@@ -20,6 +20,58 @@ function obtenerCorreo(
   return correo ? correo.trim().toLowerCase() : null;
 }
 
+// Guarda (o actualiza) la cuenta de Microsoft en la tabla Account para que
+// getGraphToken (lib/graph-daemon.ts) pueda leer el access_token y el
+// refresh_token. Con session strategy "jwt" y sin PrismaAdapter, NextAuth
+// no escribe en esta tabla por sí solo.
+async function guardarCuentaMicrosoft(
+  userId: string,
+  account: {
+    type: string;
+    provider: string;
+    providerAccountId: string;
+    access_token?: string;
+    refresh_token?: string;
+    expires_at?: number;
+    scope?: string;
+    token_type?: string;
+    id_token?: string;
+  }
+) {
+  await prisma.account.upsert({
+    where: {
+      provider_providerAccountId: {
+        provider: account.provider,
+        providerAccountId: account.providerAccountId,
+      },
+    },
+    update: {
+      userId,
+      access_token: account.access_token,
+      expires_at: account.expires_at,
+      scope: account.scope,
+      id_token: account.id_token,
+      // Microsoft solo entrega refresh_token en algunos inicios de sesión:
+      // si no llega, se conserva el que ya estaba guardado.
+      ...(account.refresh_token
+        ? { refresh_token: account.refresh_token }
+        : {}),
+    },
+    create: {
+      userId,
+      type: account.type,
+      provider: account.provider,
+      providerAccountId: account.providerAccountId,
+      access_token: account.access_token,
+      refresh_token: account.refresh_token,
+      expires_at: account.expires_at,
+      scope: account.scope,
+      token_type: account.token_type,
+      id_token: account.id_token,
+    },
+  });
+}
+
 export const authOptions: NextAuthOptions = {
   providers: [
     // ==========================================
@@ -163,6 +215,20 @@ export const authOptions: NextAuthOptions = {
           token.id = dbUser.id;
           token.email = dbUser.email;
           token.role = dbUser.role;
+
+          // Guardar la cuenta de Microsoft para poder leer el buzón con Graph.
+          // Se hace aquí (y no en events.signIn) porque en este punto ya
+          // tenemos el id real del usuario en la base de datos.
+          if (account?.provider === "azure-ad") {
+            try {
+              await guardarCuentaMicrosoft(dbUser.id, account);
+            } catch (error) {
+              console.error(
+                "No se pudo guardar la cuenta de Microsoft:",
+                error
+              );
+            }
+          }
         }
       } else if (token.id) {
         // Comprobar que el usuario siga existiendo.
