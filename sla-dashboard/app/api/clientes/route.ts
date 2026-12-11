@@ -4,6 +4,23 @@ import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 
+// Cualquier usuario con sesión iniciada.
+async function validarSesion() {
+  const session = await getServerSession(authOptions);
+
+  if (!session?.user?.id) {
+    return {
+      error: NextResponse.json(
+        { success: false, error: "No autorizado" },
+        { status: 401 }
+      ),
+    };
+  }
+
+  return { error: null };
+}
+
+// Solo administradores.
 async function validarAdmin() {
   const session = await getServerSession(authOptions);
 
@@ -34,12 +51,12 @@ async function validarAdmin() {
 }
 
 // ======================================================
-// CREAR CLIENTE
+// CREAR CLIENTE (cualquier usuario con sesión)
 // ======================================================
 
 export async function POST(request: Request) {
   try {
-    const { error } = await validarAdmin();
+    const { error } = await validarSesion();
     if (error) return error;
 
     const body = await request.json();
@@ -82,7 +99,7 @@ export async function POST(request: Request) {
 }
 
 // ======================================================
-// ELIMINAR CLIENTE
+// ELIMINAR CLIENTE (solo ADMIN)
 // ======================================================
 
 export async function DELETE(request: Request) {
@@ -104,18 +121,33 @@ export async function DELETE(request: Request) {
 
     const clave = nombre.toLocaleLowerCase("es");
 
-    // Nombres tal como están guardados (misma regla de agrupación)
+    // Nombres tal como están guardados en las solicitudes
+    // (misma regla de agrupación que la lista de clientes).
     const filas = await prisma.solicitud.findMany({
       where: { nombreCliente: { not: "" } },
       select: { nombreCliente: true },
       distinct: ["nombreCliente"],
     });
 
-    const nombresExactos = filas
+    const nombresEnSolicitudes = filas
       .map((f) => f.nombreCliente)
       .filter(
         (n): n is string => !!n && n.trim().toLocaleLowerCase("es") === clave
       );
+
+    // Nombres tal como están guardados en la tabla Cliente
+    // (permite eliminar clientes registrados que aún no tienen solicitudes).
+    const registrados = await prisma.cliente.findMany({
+      select: { nombre: true },
+    });
+
+    const nombresEnClientes = registrados
+      .map((c) => c.nombre)
+      .filter((n) => n.trim().toLocaleLowerCase("es") === clave);
+
+    const nombresExactos = Array.from(
+      new Set([...nombresEnSolicitudes, ...nombresEnClientes])
+    );
 
     if (nombresExactos.length === 0) {
       return NextResponse.json(

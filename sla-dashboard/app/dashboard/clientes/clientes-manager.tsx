@@ -1,4 +1,3 @@
-
 "use client";
 
 import "./clientes.css";
@@ -36,8 +35,10 @@ const campo = "clientes-input";
 
 export function ClientesManager({
   clientes,
+  esAdmin = false,
 }: {
   clientes: ClienteFila[];
+  esAdmin?: boolean;
 }) {
   const router = useRouter();
 
@@ -95,7 +96,7 @@ export function ClientesManager({
 
   const eliminarCliente = async (cliente: ClienteFila) => {
     const confirmar = window.confirm(
-      `¿Estás segura de que deseas eliminar a "${cliente.nombre}"?`
+      `¿Estás segura de que deseas eliminar a "${cliente.nombre}"? También se eliminarán sus solicitudes.`
     );
 
     if (!confirmar) return;
@@ -103,8 +104,10 @@ export function ClientesManager({
     setEliminando(cliente.id);
 
     try {
+      // La API busca al cliente por su nombre (el id de esta lista es solo
+      // un identificador temporal de la tabla).
       const res = await fetch(
-        `/api/clientes?id=${encodeURIComponent(cliente.id)}`,
+        `/api/clientes?nombre=${encodeURIComponent(cliente.nombre)}`,
         { method: "DELETE" }
       );
 
@@ -125,6 +128,8 @@ export function ClientesManager({
       setEliminando(null);
     }
   };
+
+  const columnas = esAdmin ? 5 : 4;
 
   return (
     <div className="clientes-page">
@@ -317,16 +322,18 @@ export function ClientesManager({
                 <TableHead>Dominio</TableHead>
                 <TableHead>País</TableHead>
                 <TableHead>Solicitudes</TableHead>
-                <TableHead className="clientes-actions-heading">
-                  Acciones
-                </TableHead>
+                {esAdmin && (
+                  <TableHead className="clientes-actions-heading">
+                    Acciones
+                  </TableHead>
+                )}
               </TableRow>
             </TableHeader>
 
             <TableBody>
               {clientes.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={5}>
+                  <TableCell colSpan={columnas}>
                     <div className="clientes-empty">
                       <div className="clientes-empty-icon">
                         <Users size={34} />
@@ -384,24 +391,26 @@ export function ClientesManager({
                       </span>
                     </TableCell>
 
-                    <TableCell className="clientes-actions-cell">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="clientes-delete-btn"
-                        onClick={() => eliminarCliente(cliente)}
-                        disabled={eliminando === cliente.id}
-                        aria-label={`Eliminar ${cliente.nombre}`}
-                        title="Eliminar cliente"
-                      >
-                        {eliminando === cliente.id ? (
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-4 w-4" />
-                        )}
-                      </Button>
-                    </TableCell>
+                    {esAdmin && (
+                      <TableCell className="clientes-actions-cell">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="clientes-delete-btn"
+                          onClick={() => eliminarCliente(cliente)}
+                          disabled={eliminando === cliente.id}
+                          aria-label={`Eliminar ${cliente.nombre}`}
+                          title="Eliminar cliente"
+                        >
+                          {eliminando === cliente.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-4 w-4" />
+                          )}
+                        </Button>
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))
               )}
