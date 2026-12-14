@@ -30,6 +30,20 @@ export const maxDuration = 300;
 const DOMINIO_INTERNO = "solutionsandpayroll.com";
 const MAX_CARACTERES_ACUSE = 200;
 
+// ======================================================
+// PRESUPUESTO DE TIEMPO
+// ======================================================
+// La función de Vercel se corta a los 300 s. Para que nunca llegue
+// ahí, se deja de trabajar antes y se responde con lo avanzado.
+// Al volver a pulsar "Procesar correos" continúa donde quedó.
+
+// Tiempo total antes de detenerse (ms).
+const TIEMPO_MAXIMO_MS = 240_000;
+
+// Tiempo máximo para revisar solicitudes pendientes (ms).
+// Se deja el resto para los correos nuevos.
+const TIEMPO_PENDIENTES_MS = 100_000;
+
 const PATRON_ACUSE =
   /\b(recibido|acuso recibo|lo (estamos )?revis(amos|ando)|lo revisaremos|estamos revisando|en revisi[oó]n|gracias por (escribir|tu|su) (correo|mensaje))\b/i;
 
@@ -211,14 +225,8 @@ function esRespuestaValida(
 
   const dominioCliente = correoCliente.split("@")[1] || "";
 
-  const esDominioLibre = [
-    "gmail.com",
-    "hotmail.com",
-    "outlook.com",
-    "yahoo.com",
-    "live.com",
-    "icloud.com",
-  ].includes(dominioCliente);
+  const esDominioLibre =
+    DOMINIOS_GENERICOS.includes(dominioCliente);
 
   const dirigido = destinatarios.some(
     (d) =>
@@ -353,6 +361,8 @@ async function evaluarRespuesta(
 // ======================================================
 
 export async function POST() {
+  const inicio = Date.now();
+
   try {
     const session = await getServerSession(authOptions);
 
@@ -419,11 +429,19 @@ export async function POST() {
     let descartadosDominio = 0;
     let revisadas = 0;
     let pasaronARespondida = 0;
+    let yaDescartados = 0;
+
+    // Si se acaba el tiempo, se detiene y se informa lo que faltó.
+    let parcial = false;
+    let pendientesSinRevisar = 0;
+    let correosSinProcesar = 0;
 
     // ==================================================
     // PASO 1: REVISAR SOLICITUDES PENDIENTES
     // ==================================================
 
+    // Las que llevan más tiempo sin revisarse van primero, para que
+    // ninguna se quede sin turno si hay que cortar a mitad.
     const pendientesGuardadas =
       await prisma.solicitud.findMany({
         where: {
@@ -433,6 +451,9 @@ export async function POST() {
             not: null,
           },
         },
+        orderBy: {
+          updatedAt: "asc",
+        },
       });
 
     console.log(
@@ -440,7 +461,20 @@ export async function POST() {
       pendientesGuardadas.length
     );
 
-    for (const sol of pendientesGuardadas) {
+    for (let i = 0; i < pendientesGuardadas.length; i++) {
+      if (Date.now() - inicio > TIEMPO_PENDIENTES_MS) {
+        parcial = true;
+        pendientesSinRevisar =
+          pendientesGuardadas.length - i;
+        console.warn(
+          "Tiempo agotado revisando pendientes. Sin revisar:",
+          pendientesSinRevisar
+        );
+        break;
+      }
+
+      const sol = pendientesGuardadas[i];
+
       try {
         const fechaRecibidoSol = new Date(
           sol.fechaRecibido
@@ -563,6 +597,69 @@ export async function POST() {
     console.log("Correos encontrados:", correos.length);
     console.log("==================================");
 
+    // Se consultan de una sola vez los correos que ya se guardaron
+    // como solicitud o que ya se descartaron antes. Así no se
+    // consulta la base de datos correo por correo.
+    const todosLosIds = Array.from(
+      new Set(
+        correos
+          .flatMap((c) => [c.id, c.internetMessageId])
+          .filter((id): id is string => Boolean(id))
+      )
+    );
+
+    const guardadasPorId = new Map<
+      string,
+      {
+        remitente: string;
+        nombreCliente: string | null;
+        paisCliente: string | null;
+      }
+    >();
+
+    const descartadosPrevios = new Set<string>();
+
+    if (todosLosIds.length > 0) {
+      const [guardadas, descartadas] = await Promise.all([
+        prisma.solicitud.findMany({
+          where: {
+            userId,
+            messageId: { in: todosLosIds },
+          },
+          select: {
+            messageId: true,
+            remitente: true,
+            nombreCliente: true,
+            paisCliente: true,
+          },
+        }),
+        prisma.correoDescartado.findMany({
+          where: {
+            userId,
+            messageId: { in: todosLosIds },
+          },
+          select: { messageId: true },
+        }),
+      ]);
+
+      for (const g of guardadas) {
+        if (g.messageId) {
+          guardadasPorId.set(g.messageId, {
+            remitente: g.remitente,
+            nombreCliente: g.nombreCliente,
+            paisCliente: g.paisCliente,
+          });
+        }
+      }
+
+      for (const d of descartadas) {
+        descartadosPrevios.add(d.messageId);
+      }
+    }
+
+    // Dominios cuyo cliente ya se aseguró en esta ejecución.
+    const clientesAsegurados = new Set<string>();
+
     for (const correo of correos) {
       try {
         const remitente = obtenerRemitente(correo);
@@ -603,28 +700,46 @@ export async function POST() {
           (id): id is string => Boolean(id)
         );
 
-        const existente = identificadores.length
-          ? await prisma.solicitud.findFirst({
-              where: {
-                userId,
-                messageId: {
-                  in: identificadores,
-                },
-              },
-            })
-          : null;
+        const existente = identificadores
+          .map((id) => guardadasPorId.get(id))
+          .find(Boolean);
 
         if (existente) {
           // Asegura el cliente de solicitudes ya guardadas.
-          await asegurarCliente(
-            existente.remitente,
-            existente.nombreCliente,
-            existente.paisCliente
-          );
-          console.log(
-            "Correo ya registrado:",
-            asunto
-          );
+          const dominioExistente =
+            existente.remitente
+              .trim()
+              .toLowerCase()
+              .split("@")
+              .pop() || "";
+
+          if (!clientesAsegurados.has(dominioExistente)) {
+            clientesAsegurados.add(dominioExistente);
+
+            await asegurarCliente(
+              existente.remitente,
+              existente.nombreCliente,
+              existente.paisCliente
+            );
+          }
+
+          continue;
+        }
+
+        // Correos que ya se clasificaron antes como "no es solicitud".
+        if (
+          identificadores.some((id) =>
+            descartadosPrevios.has(id)
+          )
+        ) {
+          yaDescartados++;
+          continue;
+        }
+
+        // Si se acabó el tiempo, se deja para la próxima ejecución.
+        if (Date.now() - inicio > TIEMPO_MAXIMO_MS) {
+          parcial = true;
+          correosSinProcesar++;
           continue;
         }
 
@@ -638,6 +753,13 @@ export async function POST() {
 
         if (!clasificacion.esSolicitud) {
           noSolicitudes++;
+
+          // Se recuerda para no volver a clasificarlo.
+          await prisma.correoDescartado.createMany({
+            data: [{ userId, messageId: correo.id }],
+            skipDuplicates: true,
+          });
+
           continue;
         }
 
@@ -804,8 +926,13 @@ export async function POST() {
       pendientes,
       errores,
       descartadosDominio,
+      yaDescartados,
       revisadas,
       pasaronARespondida,
+      parcial,
+      pendientesSinRevisar,
+      correosSinProcesar,
+      segundos: Math.round((Date.now() - inicio) / 1000),
     };
 
     return NextResponse.json({
@@ -813,6 +940,9 @@ export async function POST() {
       buzon,
       resumen,
       ...resumen,
+      mensaje: parcial
+        ? "Se procesó una parte. Vuelve a pulsar \"Procesar correos\" para continuar con el resto."
+        : undefined,
     });
   } catch (error) {
     console.error(

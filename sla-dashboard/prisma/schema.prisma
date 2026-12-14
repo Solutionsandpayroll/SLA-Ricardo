@@ -118,3 +118,11 @@ enum Role {
   USER
   ADMIN
 }
+model CorreoDescartado {
+  id        String   @id @default(cuid())
+  userId    String
+  messageId String
+  createdAt DateTime @default(now())
+
+  @@unique([userId, messageId])
+}
